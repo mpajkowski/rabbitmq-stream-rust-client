@@ -14,7 +14,7 @@ use futures::{future::BoxFuture, FutureExt};
 use tokio::sync::mpsc::channel;
 use tokio::sync::{mpsc, RwLock};
 use tokio::time::sleep;
-use tracing::{error, info, trace, warn};
+use tracing::{debug, error, info, trace, warn};
 
 use rabbitmq_stream_protocol::{message::Message, ResponseCode, ResponseKind};
 
@@ -156,12 +156,14 @@ impl<T> ProducerBuilder<T> {
         let on_closed = Arc::new(RwLock::new(self.on_closed));
 
         let waiting_confirmations: WaiterMap = Arc::new(DashMap::new());
+        let closed = Arc::new(AtomicBool::new(false));
 
         let confirm_handler = ProducerConfirmHandler {
             waiting_confirmations: waiting_confirmations.clone(),
             metrics_collector,
             on_closed: on_closed.clone(),
             handler_failed: client.handler_failed_flag(),
+            closed: closed.clone(),
         };
 
         client.set_handler(confirm_handler).await;
@@ -191,7 +193,7 @@ impl<T> ProducerBuilder<T> {
                 client,
                 publish_sequence,
                 waiting_confirmations,
-                closed: Arc::new(AtomicBool::new(false)),
+                closed,
                 sender,
                 filter_value_extractor: self.filter_value_extractor,
                 on_closed,
@@ -405,8 +407,6 @@ impl<T> Producer<T> {
         r.ok_or_else(|| ProducerPublishError::Confirmation {
             stream: self.0.stream.clone(),
         })?
-        .map_err(|err| ClientError::GenericError(Box::new(err)))
-        .map(Ok)?
     }
 
     async fn do_batch_send_with_confirm(
@@ -567,6 +567,7 @@ struct ProducerConfirmHandler {
     metrics_collector: Arc<dyn MetricsCollector>,
     on_closed: Arc<RwLock<Option<Box<dyn OnClosed + Send + Sync>>>>,
     handler_failed: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -584,7 +585,11 @@ impl MessageHandler for ProducerConfirmHandler {
                             let (_, waiter) = match self.waiting_confirmations.remove(publishing_id)
                             {
                                 Some((_, confirm_sender)) => confirm_sender,
-                                None => todo!(),
+                                // Already failed when the connection closed, or a duplicate id.
+                                None => {
+                                    debug!(publishing_id = id, "Confirm for unknown publishing id");
+                                    continue;
+                                }
                             };
                             match waiter {
                                 ProducerMessageWaiter::Once(waiter) => {
@@ -621,7 +626,13 @@ impl MessageHandler for ProducerConfirmHandler {
 
                             let (_, waiter) = match self.waiting_confirmations.remove(&id) {
                                 Some((_, confirm_sender)) => confirm_sender,
-                                None => todo!(),
+                                None => {
+                                    debug!(
+                                        publishing_id = id,
+                                        "Publish error for unknown publishing id"
+                                    );
+                                    continue;
+                                }
                             };
                             match waiter {
                                 ProducerMessageWaiter::Once(waiter) => {
@@ -645,6 +656,8 @@ impl MessageHandler for ProducerConfirmHandler {
             }
             None => {
                 info!("Connection closed");
+                // No confirmation will arrive anymore: further sends must fail, not wait.
+                self.closed.store(true, Ordering::SeqCst);
                 let on_closed = self.on_closed.read().await;
                 if let Some(on_close) = &*on_closed {
                     let mut unconfirmed: Vec<(u64, Message)> = self
@@ -660,6 +673,26 @@ impl MessageHandler for ProducerConfirmHandler {
                     on_close.on_closed(unconfirmed).await;
                 } else {
                     warn!("No on_closed handler set, unconfirmed messages will be lost.");
+                }
+                drop(on_closed);
+
+                // Fail the callbacks still waiting, so their callers are not left hanging.
+                let ids: Vec<u64> = self
+                    .waiting_confirmations
+                    .iter()
+                    .map(|entry| *entry.key())
+                    .collect();
+                for id in ids {
+                    if let Some((_, (_, waiter))) = self.waiting_confirmations.remove(&id) {
+                        match waiter {
+                            ProducerMessageWaiter::Once(waiter) => {
+                                (waiter.cb)(Err(ProducerPublishError::Closed)).await
+                            }
+                            ProducerMessageWaiter::Shared(waiter) => {
+                                (waiter.cb)(Err(ProducerPublishError::Closed)).await
+                            }
+                        }
+                    }
                 }
             }
         }

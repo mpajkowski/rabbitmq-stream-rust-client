@@ -9,7 +9,7 @@ use tracing::{trace, warn};
 use dashmap::DashMap;
 use tokio::sync::{
     mpsc::{channel, Receiver, Sender},
-    RwLock,
+    Notify, RwLock,
 };
 
 use crate::error::ClientError;
@@ -65,6 +65,7 @@ where
             correlation_id: Arc::new(AtomicU32::new(0)),
             handler: Arc::new(RwLock::new(None)),
             handler_failed: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(Notify::new()),
         })
     }
 
@@ -75,6 +76,7 @@ where
             correlation_id: Arc::new(AtomicU32::new(0)),
             handler: Arc::new(RwLock::new(Some(handler))),
             handler_failed: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(Notify::new()),
         })
     }
 
@@ -96,6 +98,12 @@ where
     #[cfg(test)]
     async fn requests_count(&self) -> usize {
         self.0.requests.len()
+    }
+
+    /// Stops the dispatcher task without waiting for the server to close the connection.
+    /// Pending requests fail and the handler receives the close notification (`None`).
+    pub fn shutdown(&self) {
+        self.0.shutdown.notify_one();
     }
 
     pub fn handler_failed_flag(&self) -> Arc<AtomicBool> {
@@ -121,6 +129,7 @@ pub(crate) struct DispatcherState<T> {
     correlation_id: Arc<AtomicU32>,
     handler: Arc<RwLock<Option<T>>>,
     handler_failed: Arc<AtomicBool>,
+    shutdown: Arc<Notify>,
 }
 
 impl<T> Clone for DispatcherState<T> {
@@ -130,6 +139,7 @@ impl<T> Clone for DispatcherState<T> {
             correlation_id: self.correlation_id.clone(),
             handler: self.handler.clone(),
             handler_failed: self.handler_failed.clone(),
+            shutdown: self.shutdown.clone(),
         }
     }
 }
@@ -182,7 +192,17 @@ where
     tokio::spawn(async move {
         trace!("Dispatcher task: listening for messages");
         let mut stream_error = None;
-        while let Some(result) = stream.next().await {
+        loop {
+            let result = tokio::select! {
+                result = stream.next() => result,
+                _ = state.shutdown.notified() => {
+                    warn!("Dispatcher shut down, the connection is considered lost");
+                    break;
+                }
+            };
+            let Some(result) = result else {
+                break;
+            };
             match result {
                 Ok(item) => match item.correlation_id() {
                     Some(correlation_id) => match item.kind_ref() {
@@ -468,5 +488,39 @@ mod tests {
             "Handler should be called many times when succeeding, got {}",
             count
         );
+    }
+
+    #[tokio::test]
+    async fn should_stop_a_silent_connection_on_shutdown() {
+        // A peer that stopped answering: the stream never yields and never ends.
+        let silent = futures::stream::pending::<crate::RabbitMQStreamResult<Response>>();
+        let (_tx, rx) = channel(MockIO::request(), silent);
+
+        let (closed_tx, mut closed_rx) = tokio_channel(1);
+        let handler = move |item: MessageResult| {
+            let closed_tx = closed_tx.clone();
+            async move {
+                if item.is_none() {
+                    let _ = closed_tx.send(()).await;
+                }
+                Ok(())
+            }
+        };
+        let dispatcher = Dispatcher::with_handler(handler);
+        dispatcher.start(rx).await;
+
+        let (_, mut pending_request) = dispatcher.response_channel().unwrap();
+
+        dispatcher.shutdown();
+
+        let timeout = std::time::Duration::from_secs(1);
+        tokio::time::timeout(timeout, closed_rx.recv())
+            .await
+            .expect("handler should be told the connection is closed");
+        let response = tokio::time::timeout(timeout, pending_request.recv())
+            .await
+            .expect("pending request should be released");
+        assert!(response.is_none());
+        assert!(dispatcher.response_channel().is_none());
     }
 }

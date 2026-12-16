@@ -6,7 +6,6 @@ use futures::{lock::Mutex, StreamExt};
 use tokio::{sync::mpsc::channel, time::sleep};
 
 use rabbitmq_stream_client::{
-    error::ClientError,
     types::{Message, OffsetSpecification, SimpleValue},
     Environment, OnClosed,
 };
@@ -707,16 +706,15 @@ async fn producer_drop_connection() {
         .send_with_confirm(Message::builder().body(b"message".to_vec()).build())
         .await;
 
+    // The lost connection is detected: the message is not confirmed and the producer reports itself closed.
     assert!(matches!(
         closed,
-        Err(rabbitmq_stream_client::error::ProducerPublishError::Timeout)
+        Err(rabbitmq_stream_client::error::ProducerPublishError::Closed)
     ));
+    assert!(producer.is_closed());
 
-    let err = producer.close().await.unwrap_err();
-    assert!(matches!(
-        err,
-        rabbitmq_stream_client::error::ProducerCloseError::Client(ClientError::ConnectionClosed)
-    ));
+    // Nothing left to close on the server side.
+    producer.close().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -940,4 +938,70 @@ async fn producer_got_back_unconfirmed_messages_on_close() {
 
         assert!(first_number < second_number, "Messages should be in order");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn super_stream_producer_recovers_after_connection_loss() {
+    let _ = tracing_subscriber::fmt::try_init();
+    let env = TestEnvironment::create_super_stream().await;
+    let client_provided_name: String = Faker.fake();
+
+    let mut super_stream_producer = env
+        .env
+        .super_stream_producer(RoutingStrategy::HashRoutingStrategy(
+            HashRoutingMurmurStrategy {
+                routing_extractor: &hash_strategy_value_extractor,
+            },
+        ))
+        .client_provided_name(&client_provided_name)
+        .build(&env.super_stream)
+        .await
+        .unwrap();
+
+    let (tx, mut rx) = channel(1);
+    let confirm = move |confirm_result| {
+        let inner_tx = tx.clone();
+        async move {
+            let _ = inner_tx.send(confirm_result).await;
+        }
+    };
+
+    super_stream_producer
+        .send(
+            Message::builder().body(b"message".to_vec()).build(),
+            confirm.clone(),
+        )
+        .await
+        .unwrap();
+
+    let result = rx.recv().await.unwrap();
+    assert!(result.unwrap().confirmed());
+
+    wait_for_named_connection(client_provided_name.clone()).await;
+
+    for connection in list_http_connection().await {
+        if connection.client_properties.get("connection_name") == Some(&client_provided_name) {
+            drop_connection(connection).await;
+        }
+    }
+
+    // Let the client notice the connections are gone.
+    sleep(Duration::from_secs(1)).await;
+
+    super_stream_producer
+        .send(
+            Message::builder().body(b"message".to_vec()).build(),
+            confirm,
+        )
+        .await
+        .unwrap();
+
+    // Without recovery the confirmation never comes.
+    let result = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.unwrap().confirmed());
+
+    super_stream_producer.close().await.unwrap();
 }

@@ -726,10 +726,14 @@ impl Client {
                 let last_message = last_received_message.read().await;
                 if now.duration_since(*last_message) >= Duration::from_secs(timeout_threashold) {
                     warn!("Heartbeat timeout reached. Force closing connection.");
-                    if !client.is_closed() {
-                        if let Err(e) = client.close().await {
-                            warn!("Error closing client: {}", e);
-                        }
+                    // The peer stopped answering, so a graceful close would wait for its reply forever.
+                    // Stop the dispatcher instead: pending requests fail and handlers see the close.
+                    client.dispatcher.shutdown();
+                    let drop_connection = client.force_drop_connection();
+                    if let Err(e) =
+                        tokio::time::timeout(Duration::from_secs(5), drop_connection).await
+                    {
+                        warn!("Timed out dropping connection: {}", e);
                     }
                     break;
                 }

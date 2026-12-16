@@ -1,6 +1,5 @@
 use crate::error::ProducerCloseError;
 use crate::{
-    client::Client,
     environment::Environment,
     error::{ProducerCreateError, ProducerPublishError, SuperStreamProducerPublishError},
     producer::{ConfirmationStatus, NoDedup, Producer},
@@ -34,7 +33,6 @@ pub struct SuperStreamProducerBuilder<T> {
 
 pub struct SuperStreamProducerInternal {
     pub(crate) environment: Environment,
-    client: Client,
     // TODO: implement filtering for superstream
     filter_value_extractor: Option<FilterValueExtractor>,
     client_provided_name: String,
@@ -53,12 +51,17 @@ impl SuperStreamProducer<NoDedup> {
     where
         Fut: Future<Output = ()> + Send + Sync + 'static,
     {
+        // The metadata connection may have been lost since the last send: open a new one.
+        if self.2.client.is_closed() {
+            self.2.client = self.0.environment.create_client().await?;
+        }
+
         let routes = match &self.4 {
             RoutingStrategy::HashRoutingStrategy(routing_strategy) => {
-                routing_strategy.routes(&message, &mut self.2).await
+                routing_strategy.routes(&message, &mut self.2).await?
             }
             RoutingStrategy::RoutingKeyStrategy(routing_strategy) => {
-                routing_strategy.routes(&message, &mut self.2).await
+                routing_strategy.routes(&message, &mut self.2).await?
             }
         };
 
@@ -67,7 +70,7 @@ impl SuperStreamProducer<NoDedup> {
         }
 
         for route in routes.into_iter() {
-            if !self.1.contains_key(route.as_str()) {
+            if self.1.get(&route).is_none_or(Producer::is_closed) {
                 let producer = self
                     .0
                     .environment
@@ -86,7 +89,9 @@ impl SuperStreamProducer<NoDedup> {
     }
 
     pub async fn close(self) -> Result<(), ProducerCloseError> {
-        self.0.client.close().await?;
+        if !self.2.client.is_closed() {
+            self.2.client.close().await?;
+        }
 
         let mut err: Option<ProducerCloseError> = None;
         let mut is_error = false;
@@ -120,14 +125,13 @@ impl<T> SuperStreamProducerBuilder<T> {
 
         let super_stream_metadata = DefaultSuperStreamMetadata {
             super_stream: super_stream.to_string(),
-            client: client.clone(),
+            client,
             partitions: Vec::new(),
             routes: HashMap::new(),
         };
 
         let super_stream_producer = SuperStreamProducerInternal {
             environment: self.environment.clone(),
-            client,
             filter_value_extractor: self.filter_value_extractor,
             client_provided_name: self.client_provided_name,
         };

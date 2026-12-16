@@ -1,4 +1,5 @@
 use crate::client::Client;
+use crate::error::ClientError;
 
 use murmur3::murmur3_32;
 use rabbitmq_stream_protocol::message::Message;
@@ -14,26 +15,27 @@ pub struct DefaultSuperStreamMetadata {
 }
 
 impl DefaultSuperStreamMetadata {
-    pub async fn partitions(&mut self) -> Vec<String> {
+    pub async fn partitions(&mut self) -> Result<Vec<String>, ClientError> {
         if self.partitions.is_empty() {
-            let response = self.client.partitions(self.super_stream.clone()).await;
+            let response = self.client.partitions(self.super_stream.clone()).await?;
 
-            self.partitions = response.unwrap().streams;
+            self.partitions = response.streams;
         }
-        self.partitions.clone()
+
+        Ok(self.partitions.clone())
     }
-    pub async fn routes(&mut self, routing_key: String) -> Vec<String> {
+
+    pub async fn routes(&mut self, routing_key: String) -> Result<Vec<String>, ClientError> {
         if !self.routes.contains_key(&routing_key) {
             let response = self
                 .client
                 .route(routing_key.clone(), self.super_stream.clone())
-                .await;
+                .await?;
 
-            self.routes
-                .insert(routing_key.clone(), response.unwrap().streams);
+            self.routes.insert(routing_key.clone(), response.streams);
         }
 
-        self.routes.get(routing_key.as_str()).unwrap().clone()
+        Ok(self.routes.get(routing_key.as_str()).unwrap().clone())
     }
 }
 
@@ -49,7 +51,7 @@ impl RoutingKeyRoutingStrategy {
         &self,
         message: &Message,
         metadata: &mut DefaultSuperStreamMetadata,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>, ClientError> {
         let key = (self.routing_extractor)(message);
 
         metadata.routes(key).await
@@ -66,20 +68,27 @@ impl HashRoutingMurmurStrategy {
         &self,
         message: &Message,
         metadata: &mut DefaultSuperStreamMetadata,
-    ) -> Vec<String> {
-        let mut streams: Vec<String> = Vec::new();
-
+    ) -> Result<Vec<String>, ClientError> {
         let key = (self.routing_extractor)(message);
-        let hash_result = murmur3_32(&mut Cursor::new(key), 104729);
+        let hash_result = murmur3_32(&mut Cursor::new(key), 104729)?;
 
-        let partitions = metadata.partitions().await;
+        let partitions = metadata.partitions().await?;
         let number_of_partitions = partitions.len();
-        let route = hash_result.unwrap() % number_of_partitions as u32;
 
-        let stream = partitions.into_iter().nth(route as usize).unwrap();
-        streams.push(stream);
+        // unknown super stream: no partitions to route to.
+        if number_of_partitions == 0 {
+            return Ok(Vec::new());
+        }
 
-        streams
+        let route_idx = hash_result % number_of_partitions as u32;
+
+        let streams = partitions
+            .into_iter()
+            .nth(route_idx as usize)
+            .into_iter()
+            .collect();
+
+        Ok(streams)
     }
 }
 

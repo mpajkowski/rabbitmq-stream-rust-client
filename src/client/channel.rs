@@ -72,11 +72,10 @@ impl<T: Sink<Request> + Unpin> ChannelSender<T> {
     }
 
     pub async fn close(&self) -> Result<(), T::Error> {
-        let mut channel = self.inner.lock().await;
-        channel.close().await?;
+        // Mark the channel closed first: closing the sink may block on a dead connection.
         self.closed.store(true, Relaxed);
-
-        Ok(())
+        let mut channel = self.inner.lock().await;
+        channel.close().await
     }
 }
 

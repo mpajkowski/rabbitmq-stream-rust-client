@@ -119,6 +119,8 @@ pub enum SuperStreamProducerPublishError {
     ProducerPublishError(),
     #[error("Failed to create a producer")]
     ProducerCreateError(),
+    #[error("Failed to resolve the super stream route: {0}")]
+    Routing(#[from] ClientError),
 }
 
 impl From<ProducerPublishError> for SuperStreamProducerPublishError {

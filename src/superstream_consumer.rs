@@ -68,7 +68,7 @@ impl SuperStreamConsumerBuilder {
             partitions: Vec::new(),
             routes: HashMap::new(),
         };
-        let partitions = super_stream_metadata.partitions().await;
+        let partitions = super_stream_metadata.partitions().await?;
 
         if self.is_single_active_consumer {
             self.properties
@@ -89,8 +89,7 @@ impl SuperStreamConsumerBuilder {
                 .properties(self.properties.clone())
                 .enable_single_active_consumer(self.is_single_active_consumer)
                 .build(partition.as_str())
-                .await
-                .unwrap();
+                .await?;
 
             handlers.push(consumer.handle());
 
