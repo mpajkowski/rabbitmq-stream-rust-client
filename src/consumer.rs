@@ -18,8 +18,10 @@ use rabbitmq_stream_protocol::{
 use core::option::Option::None;
 use futures::FutureExt;
 use std::future::Future;
+use std::time::Duration;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
-use tracing::trace;
+use tokio::time::timeout;
+use tracing::{trace, warn};
 
 use crate::error::ConsumerStoreOffsetError;
 
@@ -29,6 +31,9 @@ use crate::{
     Client, Environment, MetricsCollector,
 };
 use futures::{future::BoxFuture, task::AtomicWaker, Stream};
+
+/// How long to wait for more deliveries of a closed consumer.
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
 
 type FilterPredicate = Option<Arc<dyn Fn(&Message) -> bool + Send + Sync>>;
 
@@ -186,20 +191,26 @@ impl ConsumerBuilder {
                 1,
                 self.properties.clone(),
             )
-            .await?;
+            .await;
 
-        if response.is_ok() {
-            Ok(Consumer {
-                name: self.consumer_name.clone(),
-                receiver: rx,
-                internal: consumer,
-            })
-        } else {
-            Err(ConsumerCreateError::Create {
+        let error = match response {
+            Ok(response) if response.is_ok() => {
+                return Ok(Consumer {
+                    name: self.consumer_name.clone(),
+                    receiver: rx,
+                    internal: consumer,
+                })
+            }
+            Ok(response) => ConsumerCreateError::Create {
                 stream: stream.to_owned(),
                 status: response.code().clone(),
-            })
-        }
+            },
+            Err(err) => err.into(),
+        };
+
+        // Heartbeats would keep the unused connection open.
+        let _ = client.close().await;
+        Err(error)
     }
 
     pub fn offset(mut self, offset_specification: OffsetSpecification) -> Self {
@@ -267,6 +278,20 @@ impl Consumer {
     /// Check if the consumer is closed
     pub fn is_closed(&self) -> bool {
         self.internal.is_closed()
+    }
+
+    /// Closes the connection of a consumer that is already marked as closed, and returns the
+    /// deliveries it had received before.
+    pub(crate) async fn drain(mut self) -> Vec<Delivery> {
+        self.internal.closed.store(true, Relaxed);
+        let _ = self.internal.client.close().await;
+
+        // A handler may still be pushing the messages of the last chunk.
+        let mut deliveries = Vec::new();
+        while let Ok(Some(item)) = timeout(DRAIN_TIMEOUT, self.receiver.recv()).await {
+            deliveries.extend(item.ok());
+        }
+        deliveries
     }
 
     pub async fn store_offset(&self, offset: u64) -> Result<(), ConsumerStoreOffsetError> {
@@ -448,6 +473,13 @@ impl MessageHandler for ConsumerMessageHandler {
                             )
                             .await;
                     }
+                } else if let ResponseKind::MetadataUpdate(update) = response.kind_ref() {
+                    // The broker removed the subscription, for example because the stream has a
+                    // new leader. The connection stays open but delivers nothing anymore.
+                    warn!(stream = %self.0.stream, ?update, "Subscription lost, closing consumer");
+                    self.0.closed.store(true, Relaxed);
+                    self.0.waker.wake();
+                    let _ = self.0.client.close().await;
                 }
             }
             Some(Err(err)) => {

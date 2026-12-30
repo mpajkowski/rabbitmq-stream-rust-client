@@ -175,6 +175,11 @@ pub enum ConsumerDeliveryError {
         stream: String,
         status: ResponseCode,
     },
+    #[error("Failed to resubscribe to partition {stream}: {source}")]
+    PartitionLost {
+        stream: String,
+        source: ConsumerCreateError,
+    },
     #[error(transparent)]
     Client(#[from] ClientError),
 }

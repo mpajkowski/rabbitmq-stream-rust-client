@@ -252,18 +252,23 @@ impl Client {
         if self.is_closed() {
             return Err(ClientError::AlreadyClosed);
         }
-        let _: CloseResponse = self
+        let response: RabbitMQStreamResult<CloseResponse> = self
             .send_and_receive(|correlation_id| {
                 CloseRequest::new(correlation_id, ResponseCode::Ok, "Ok".to_owned())
             })
-            .await?;
+            .await;
 
         let mut state = self.state.write().await;
         // This stop the tokio task that performs heartbeats
         state.heartbeat_task.take();
         drop(state);
 
-        self.force_drop_connection().await
+        // Also after a failed request: the socket can outlive the dispatcher, and the broker would
+        // keep the subscriptions of this connection.
+        let dropped = tokio::time::timeout(Duration::from_secs(5), self.force_drop_connection())
+            .await
+            .unwrap_or(Err(ClientError::ConnectionClosed));
+        response.and(dropped)
     }
 
     async fn force_drop_connection(&self) -> RabbitMQStreamResult<()> {

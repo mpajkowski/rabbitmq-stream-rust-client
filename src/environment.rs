@@ -140,7 +140,15 @@ impl Environment {
             .create_client_with_options(opt_with_client_provided_name.clone())
             .await?;
 
-        if let Some(metadata) = client.metadata(vec![stream.to_string()]).await?.get(stream) {
+        let metadata = match client.metadata(vec![stream.to_string()]).await {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                let _ = client.close().await;
+                return Err(err.into());
+            }
+        };
+
+        if let Some(metadata) = metadata.get(stream) {
             // If there are no replicas we do not reassign client, meaning we just keep reading from the leader.
             // This is desired behavior in case there is only one node in the cluster.
             let mut rng: StdRng = rand::make_rng();
@@ -177,6 +185,8 @@ impl Environment {
                 }
             }
         } else {
+            // Heartbeats would keep the unused connection open.
+            let _ = client.close().await;
             return Err(ConsumerCreateError::StreamDoesNotExist {
                 stream: stream.into(),
             });

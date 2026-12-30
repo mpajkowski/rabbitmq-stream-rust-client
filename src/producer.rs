@@ -164,6 +164,7 @@ impl<T> ProducerBuilder<T> {
             on_closed: on_closed.clone(),
             handler_failed: client.handler_failed_flag(),
             closed: closed.clone(),
+            client: client.clone(),
         };
 
         client.set_handler(confirm_handler).await;
@@ -568,11 +569,23 @@ struct ProducerConfirmHandler {
     on_closed: Arc<RwLock<Option<Box<dyn OnClosed + Send + Sync>>>>,
     handler_failed: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
+    client: Client,
 }
 
 #[async_trait::async_trait]
 impl MessageHandler for ProducerConfirmHandler {
     async fn handle_message(&self, item: MessageResult) -> RabbitMQStreamResult<()> {
+        if let Some(Ok(response)) = &item {
+            if let ResponseKind::MetadataUpdate(update) = response.kind_ref() {
+                // The broker removed the publisher, for example because the stream has a new
+                // leader. Closing the connection notifies this handler again, with `None`.
+                warn!(?update, "Publisher lost, closing producer");
+                self.closed.store(true, Ordering::SeqCst);
+                let _ = self.client.close().await;
+                return Ok(());
+            }
+        }
+
         match item {
             Some(Ok(response)) => {
                 match response.kind() {

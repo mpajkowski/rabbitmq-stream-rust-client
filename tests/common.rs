@@ -239,3 +239,62 @@ pub async fn drop_connection(connection: RabbitConnection) {
         .await
         .unwrap();
 }
+
+#[allow(unused)]
+pub async fn list_named_connections(connection_name: &str) -> Vec<RabbitConnection> {
+    list_http_connection()
+        .await
+        .into_iter()
+        .filter(|x| {
+            x.client_properties
+                .get("connection_name")
+                .is_some_and(|name| name == connection_name)
+        })
+        .collect()
+}
+
+/// Waits until the broker has exactly `count` connections with the given name.
+///
+/// The management API lists new connections with a delay of a few seconds.
+#[allow(unused)]
+pub async fn wait_for_named_connections(
+    connection_name: &str,
+    count: usize,
+) -> Vec<RabbitConnection> {
+    let mut found = 0;
+    for _ in 0..60 {
+        let connections = list_named_connections(connection_name).await;
+        if connections.len() == count {
+            return connections;
+        }
+        found = connections.len();
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+    }
+    panic!("Expected {} connections, found {}. timeout", count, found);
+}
+
+/// Restarts a stream, which elects a new leader. The broker drops the subscriptions and the
+/// publishers of the stream, but keeps their connections open.
+///
+/// There is no HTTP API for this, so it runs the CLI in the container of the test broker.
+#[allow(unused)]
+pub async fn restart_stream(stream: &str) {
+    let output = tokio::process::Command::new("docker")
+        .args(["ps", "--quiet", "--filter", "publish=5552"])
+        .output()
+        .await
+        .expect("docker is needed to restart a stream");
+    let containers = String::from_utf8(output.stdout).unwrap();
+    let container = containers
+        .lines()
+        .next()
+        .expect("No container publishes the port 5552, see `make rabbitmq-server`");
+
+    let output = tokio::process::Command::new("docker")
+        .args(["exec", container, "rabbitmq-streams", "restart_stream"])
+        .arg(stream)
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "Cannot restart: {:?}", output);
+}
