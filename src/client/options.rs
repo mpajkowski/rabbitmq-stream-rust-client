@@ -5,8 +5,9 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::{
     rustls::{
         self,
+        crypto::{aws_lc_rs, CryptoProvider},
         pki_types::{CertificateDer, PrivateKeyDer},
-        ClientConfig,
+        ClientConfig, ConfigBuilder, WantsVerifier,
     },
     TlsConnector,
 };
@@ -141,7 +142,7 @@ impl ClientOptions {
             } => {
                 let roots = build_root_store(root_certificates_path).await?;
 
-                let builder = ClientConfig::builder().with_root_certificates(roots);
+                let builder = tls_config_builder()?.with_root_certificates(roots);
                 let config = match client_certificates {
                     Some(client_certificates) => {
                         let client_certs = match build_client_certificates(
@@ -414,6 +415,15 @@ fn build_client_certificates(
         .collect()
 }
 
+/// Uses the default crypto provider of the process, if the application has installed one.
+fn tls_config_builder() -> Result<ConfigBuilder<ClientConfig, WantsVerifier>, ClientError> {
+    let provider = CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(aws_lc_rs::default_provider()));
+
+    Ok(ClientConfig::builder_with_provider(provider).with_safe_default_protocol_versions()?)
+}
+
 async fn build_tls_client_configuration_untrusted() -> Result<ClientConfig, ClientError> {
     mod danger {
         use rustls::client::danger::HandshakeSignatureValid;
@@ -477,7 +487,7 @@ async fn build_tls_client_configuration_untrusted() -> Result<ClientConfig, Clie
         }
     }
 
-    let config = ClientConfig::builder()
+    let config = tls_config_builder()?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(danger::NoCertificateVerification {}))
         .with_no_client_auth();

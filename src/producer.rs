@@ -493,7 +493,7 @@ impl<T> Producer<T> {
             if let Err(err) = self.0.close().await {
                 error!(error = ?err, "Failed to close producer after send error");
             }
-            return Err(ClientError::GenericError(Box::new(e)))?;
+            return Err(ClientError::GenericError(Box::new(e)).into());
         }
 
         Ok(())
@@ -537,7 +537,7 @@ impl<T> Producer<T> {
 
             // Queue the message for sending
             if let Err(e) = self.0.sender.send(client_message).await {
-                return Err(ClientError::GenericError(Box::new(e)))?;
+                return Err(ClientError::GenericError(Box::new(e)).into());
             }
         }
 
